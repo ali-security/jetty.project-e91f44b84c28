@@ -921,4 +921,89 @@ public class HttpURITest
     {
         assertThrows(IllegalArgumentException.class, () -> HttpURI.from(uri));
     }
+
+    public static Stream<String> confusingAuthorities()
+    {
+        return Stream.of(
+            // browsers take "browser.check" as the host, so these must not yield "vulndetector.com"
+            "http://browser.check &@vulndetector.com/",
+            "http://browser.check #@vulndetector.com/",
+            "http://browser.check?@vulndetector.com/",
+            "http://browser.check#@vulndetector.com/",
+            "http://vulndetector.com\\/",
+
+            // a port must not hide user info
+            "http://host:80#@evil.com/",
+            "http://host:80?@evil.com/",
+            "http://host:80 @evil.com/",
+            "http://host:80\\@evil.com/",
+
+            // a password may only contain user info characters and must be terminated by '@'
+            "http://user:pass#@evil.com/",
+            "http://user:pass?@evil.com/",
+            "http://user:pass &@evil.com/",
+            "http://user:pass\\@evil.com/",
+            "http://user:%zz@evil.com/",
+            "http://user:password/path",
+            "http://user:password",
+
+            // an IP literal may only be followed by a port or a path, and is never user info
+            "http://[::1]@evil.com/",
+            "http://[::1]#@evil.com/",
+            "http://[::1]?@evil.com/",
+            "http://[::1]\\@evil.com/",
+            "http://[::1]:80@evil.com/",
+            "http://[::1]:pass@evil.com/",
+            "http://[::1]:80#@evil.com/",
+
+            // an incomplete % encoding must not be terminated by an authority delimiter
+            "http://host%:80/abc",
+            "http://host%4",
+            "http://user%4@abcd/",
+
+            // user info may only be given once
+            "http://a@b:c@evil.com/"
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("confusingAuthorities")
+    public void testConfusingAuthority(String uri)
+    {
+        assertThrows(IllegalArgumentException.class, () -> HttpURI.from(uri));
+    }
+
+    public static Stream<Arguments> validAuthorities()
+    {
+        return Stream.of(
+            Arguments.of("http://host", null, "host", -1, null),
+            Arguments.of("http://host:8080/path", null, "host", 8080, "/path"),
+            Arguments.of("http://user@host:8080/path", "user", "host", 8080, "/path"),
+            Arguments.of("http://user:password@host:8080/path", "user:password", "host", 8080, "/path"),
+            Arguments.of("http://user:1234@host/path", "user:1234", "host", -1, "/path"),
+            Arguments.of("http://user:12ab@host/path", "user:12ab", "host", -1, "/path"),
+            Arguments.of("http://user:@host/path", "user:", "host", -1, "/path"),
+            Arguments.of("http://user:p%40ss@host/path", "user:p%40ss", "host", -1, "/path"),
+            Arguments.of("http://user:%40pass@host:8080/path", "user:%40pass", "host", 8080, "/path"),
+            Arguments.of("http://user:pass!$&'()*+,=@host/path", "user:pass!$&'()*+,=", "host", -1, "/path"),
+            Arguments.of("http://[::1]", null, "[::1]", -1, null),
+            Arguments.of("http://[::1]:8080", null, "[::1]", 8080, null),
+            Arguments.of("http://[::1]/path", null, "[::1]", -1, "/path"),
+            Arguments.of("http://user@[::1]:8080/path", "user", "[::1]", 8080, "/path"),
+            Arguments.of("http://[::ffff:192.0.2.1]:8080/path", null, "[::ffff:192.0.2.1]", 8080, "/path"),
+            Arguments.of("http://[::1]/./two", null, "[::1]", -1, "/two")
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("validAuthorities")
+    public void testValidAuthority(String input, String user, String host, int port, String decodedPath)
+    {
+        HttpURI uri = HttpURI.from(input);
+        assertThat(uri.getUser(), is(user));
+        assertThat(uri.getHost(), is(host));
+        assertThat(uri.getPort(), is(port));
+        assertThat(uri.getDecodedPath(), is(decodedPath));
+        assertThat(uri.hasViolation(Violation.USER_INFO), is(user != null));
+    }
 }

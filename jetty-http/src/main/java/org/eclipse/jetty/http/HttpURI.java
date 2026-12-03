@@ -529,6 +529,16 @@ public interface HttpURI
 
         private static final boolean[] __unreservedPctEncodedSubDelims;
 
+        private static boolean isDigit(char c)
+        {
+            return (c >= '0') && (c <= '9');
+        }
+
+        private static boolean isIpLiteral(String host)
+        {
+            return host != null && host.startsWith("[");
+        }
+
         private static boolean isHexDigit(char c)
         {
             return (((c >= 'a') && (c <= 'f')) || // ALPHA (lower)
@@ -1060,6 +1070,7 @@ public interface HttpURI
             int encodedValue = 0; // the partial encoded value
             boolean dot = false; // set to true if the path contains . or .. segments
             int end = uri.length();
+            boolean password = false; // set to true if the authority text after a ':' is a password, not a port
             _emptySegment = false;
             for (int i = 0; i < end; i++)
             {
@@ -1202,7 +1213,8 @@ public interface HttpURI
                         switch (c)
                         {
                             case '/':
-                                if (encodedCharacters > 0)
+                                // a pending password must be terminated by '@'
+                                if (encodedCharacters > 0 || password)
                                     throw new IllegalArgumentException("Bad authority");
                                 _host = uri.substring(mark, i);
                                 encoded = false;
@@ -1211,16 +1223,21 @@ public interface HttpURI
                                 state = State.PATH;
                                 break;
                             case ':':
+                                // an incomplete % encoding or a password cannot be terminated by the port separator
+                                if (encodedCharacters > 0 || password)
+                                    throw new IllegalArgumentException("Bad authority");
                                 if (i > mark)
                                     _host = uri.substring(mark, i);
                                 mark = i + 1;
                                 state = State.PORT;
                                 break;
                             case '@':
-                                if (_user != null)
+                                if (_user != null || encodedCharacters > 0)
                                     throw new IllegalArgumentException("Bad authority");
                                 _user = uri.substring(mark, i);
                                 _violations.add(Violation.USER_INFO);
+                                password = false;
+                                encoded = false;
                                 mark = i + 1;
                                 break;
                             case '[':
@@ -1260,20 +1277,35 @@ public interface HttpURI
                             case '/':
                                 throw new IllegalArgumentException("No closing ']' for ipv6 in " + uri);
                             case ']':
+                                _host = uri.substring(mark, i + 1);
+                                if (i + 1 == end)
+                                {
+                                    // the IP literal ends the URI
+                                    mark = end;
+                                    state = State.HOST;
+                                    break;
+                                }
                                 c = uri.charAt(++i);
-                                _host = uri.substring(mark, i);
                                 if (c == ':')
                                 {
                                     mark = i + 1;
                                     state = State.PORT;
                                 }
-                                else
+                                else if (c == '/')
                                 {
                                     pathMark = mark = i;
+                                    segment = mark + 1;
                                     state = State.PATH;
+                                }
+                                else
+                                {
+                                    // only a port or a path may follow an IP literal
+                                    throw new IllegalArgumentException("Bad authority");
                                 }
                                 break;
                             case ':':
+                            case '.':
+                                // '.' is allowed for IPv4 in IPv6 addresses, eg [::ffff:192.0.2.1]
                                 break;
                             default:
                                 if (!isHexDigit(c))
@@ -1286,7 +1318,8 @@ public interface HttpURI
                     {
                         if (c == '@')
                         {
-                            if (_user != null)
+                            // user info cannot contain an IP literal
+                            if (_user != null || isIpLiteral(_host))
                                 throw new IllegalArgumentException("Bad authority");
                             // It wasn't a port, but a password!
                             _user = _host + ":" + uri.substring(mark, i);
@@ -1300,6 +1333,27 @@ public interface HttpURI
                             pathMark = mark = i;
                             segment = i + 1;
                             state = State.PATH;
+                        }
+                        else if (!isDigit(c))
+                        {
+                            if (isUnreservedPctEncodedOrSubDelim(c) && !isIpLiteral(_host))
+                            {
+                                // must be a password, so parse again from the start of the user info
+                                password = true;
+                                state = State.HOST;
+                                if (_host != null)
+                                {
+                                    mark = mark - _host.length() - 1;
+                                    _host = null;
+                                }
+                                if (c == '%')
+                                {
+                                    encoded = true;
+                                    encodedCharacters = 2;
+                                }
+                                break;
+                            }
+                            throw new IllegalArgumentException("Bad authority");
                         }
                         break;
                     }
@@ -1447,6 +1501,9 @@ public interface HttpURI
                     _path = uri.substring(mark, end);
                     break;
                 case HOST:
+                    // an incomplete % encoding or a password must not end the authority
+                    if (encodedCharacters > 0 || password)
+                        throw new IllegalArgumentException("Bad authority");
                     if (end > mark)
                         _host = uri.substring(mark, end);
                     break;
