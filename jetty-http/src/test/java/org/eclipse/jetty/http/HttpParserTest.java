@@ -959,7 +959,7 @@ public class HttpParserTest
                 "Header1: value1\r\n" +
                 "Transfer-Encoding: chunked\r\n" +
                 "\r\n" +
-                "a;\r\n" +
+                "a;ext\r\n" +
                 "0123456789\r\n" +
                 "1a\r\n" +
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n" +
@@ -989,7 +989,7 @@ public class HttpParserTest
                 "Header1: value1\r\n" +
                 "Transfer-Encoding: chunked, identity\r\n" +
                 "\r\n" +
-                "a;\r\n" +
+                "a;ext\r\n" +
                 "0123456789\r\n" +
                 "1a\r\n" +
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n" +
@@ -1013,7 +1013,7 @@ public class HttpParserTest
                 "Header1: value1\r\n" +
                 "Transfer-Encoding: chunked\r\n" +
                 "\r\n" +
-                "a;\r\n" +
+                "a;ext\r\n" +
                 "0123456789\r\n" +
                 "1a\r\n" +
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n" +
@@ -1047,7 +1047,7 @@ public class HttpParserTest
             "GET /chunk HTTP/1.0\r\n" +
                 "Transfer-Encoding: chunked\r\n" +
                 "\r\n" +
-                "a;\r\n" +
+                "a;ext\r\n" +
                 "0123456789\r\n" +
                 "1a\r\n" +
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n" +
@@ -1086,7 +1086,7 @@ public class HttpParserTest
                 "Header1: value1\r\n" +
                 "Transfer-Encoding: chunked\r\n" +
                 "\r\n" +
-                "a;\r\n" +
+                "a;ext\r\n" +
                 "0123456789\r\n" +
                 "1a\r\n" +
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n" +
@@ -1118,7 +1118,7 @@ public class HttpParserTest
                 "Header1: value1\r\n" +
                 "Transfer-Encoding: chunked\r\n" +
                 "\r\n" +
-                "a;\r\n" +
+                "a;ext\r\n" +
                 "0123456789\r\n" +
                 "1a\r\n" +
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n" +
@@ -1182,7 +1182,7 @@ public class HttpParserTest
                 "Header1: value1\r\n" +
                 "Transfer-Encoding: chunked\r\n" +
                 "\r\n" +
-                "a;\r\n" +
+                "a;ext\r\n" +
                 "0123456789\r\n");
         HttpParser.RequestHandler handler = new Handler();
         HttpParser parser = new HttpParser(handler);
@@ -1200,6 +1200,237 @@ public class HttpParserTest
         assertTrue(_early);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "a;ext",
+        "a;ext1;ext2",
+        "a ;ext",
+        "a\t;\text",
+        "a;ext=val",
+        "a ; ext = val",
+        "a;ext=\"val\"",
+        "a;ext=\"v a;l\"",
+        "a;ext=\"\\\"val\\\"\"",
+        "a;ext1=1;ext2=\"2\"",
+        "a;ext1=\"1\" ;ext2=2",
+        "A;ext"
+    })
+    public void testChunkExtensionValid(String chunkSizeLine)
+    {
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "POST /chunk HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                chunkSizeLine + "\r\n" +
+                "0123456789\r\n" +
+                "0;last=\"chunk\"\r\n" +
+                "\r\n");
+        HttpParser.RequestHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler);
+        parseAll(parser, buffer);
+
+        assertNull(_bad);
+        assertFalse(_early);
+        assertEquals("0123456789", _content);
+        assertTrue(_headerCompleted);
+        assertTrue(_messageCompleted);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        // Empty extension after the ';'.
+        "a;",
+        // Bad white space not followed by an extension.
+        "a ",
+        "a x",
+        // Characters that are neither hex digits nor an extension.
+        "aZ",
+        "a,ext",
+        // Bad extension names and values.
+        "a;\"ext\"",
+        "a;ext=",
+        "a;ext=val=x",
+        "a;ext=\"val\"x",
+        // Line terminators inside a quoted value.
+        "a;ext=\"val",
+        "a;ext=\"v\nal\"",
+        "a;ext=\"\\\nval\""
+    })
+    public void testChunkExtensionInvalid(String chunkSizeLine)
+    {
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "POST /chunk HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                chunkSizeLine + "\r\n" +
+                "0123456789\r\n" +
+                "0\r\n" +
+                "\r\n");
+        HttpParser.RequestHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler);
+        parseAll(parser, buffer);
+
+        // Errors after the header are reported as an early EOF.
+        assertTrue(_headerCompleted);
+        assertTrue(_early);
+        assertNull(_content);
+        assertFalse(_messageCompleted);
+    }
+
+    @Test
+    public void testChunkExtensionQuotedValueWithCRLFCannotSmuggleRequest()
+    {
+        // A line terminator inside a quoted chunk extension value must not end the
+        // chunk size line, otherwise the remaining bytes are parsed as a new request.
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "POST / HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                "1;a=\"\r\n" +
+                "X\r\n" +
+                "0\r\n" +
+                "\r\n" +
+                "GET /smuggled HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "\r\n" +
+                "\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+        HttpParser.RequestHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler);
+
+        // Parse the whole buffer as a persistent connection would.
+        List<String> uris = new ArrayList<>();
+        while (buffer.hasRemaining())
+        {
+            parseAll(parser, buffer);
+            uris.add(_uriOrStatus);
+            if (!parser.isState(State.END))
+                break;
+        }
+
+        assertTrue(_early);
+        assertNull(_content);
+        assertFalse(_messageCompleted);
+        assertThat(uris, contains("/"));
+    }
+
+    @Test
+    public void testResponseChunkExtensionQuotedValueWithCRLF()
+    {
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                "1;a=\"\r\n" +
+                "X\r\n" +
+                "0\r\n" +
+                "\r\n" +
+                "\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n");
+        HttpParser.ResponseHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler);
+        parseAll(parser, buffer);
+
+        assertTrue(_early);
+        assertNull(_content);
+        assertFalse(_messageCompleted);
+    }
+
+    @Test
+    public void testChunkDataNotTerminatedByCRLF()
+    {
+        // The chunk data must be exactly followed by a line terminator.
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "POST /chunk HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                "5\r\n" +
+                "123450\r\n" +
+                "\r\n");
+        HttpParser.RequestHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler);
+        parseAll(parser, buffer);
+
+        assertTrue(_early);
+        assertEquals("12345", _content);
+        assertFalse(_messageCompleted);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"8000000000000000", "FFFFFFFFFFFFFFFF", "1FFFFFFFFFFFFFFFF"})
+    public void testChunkSizeTooLarge(String chunkSize)
+    {
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "POST /chunk HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                chunkSize + "\r\n" +
+                "abcdefgh\r\n");
+        HttpParser.RequestHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler);
+        parseAll(parser, buffer);
+
+        assertTrue(_early);
+        assertNull(_content);
+    }
+
+    @Test
+    public void testChunkSizeCanBeALong()
+    {
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "POST /chunk HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                "1FFFFFFFF\r\n" +
+                "abcdefgh\r\n");
+        HttpParser.RequestHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler);
+        parseAll(parser, buffer);
+
+        assertNull(_bad);
+        assertFalse(_early);
+        assertEquals("abcdefgh\r\n", _content);
+        assertFalse(_messageCompleted);
+    }
+
+    @Test
+    public void testChunkExtensionTooLarge()
+    {
+        // Chunk extensions are counted against the max header bytes.
+        StringBuilder extension = new StringBuilder();
+        for (int i = 0; i < 1024; i++)
+        {
+            extension.append(";ext").append(i);
+        }
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "POST /chunk HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                "a" + extension + "\r\n" +
+                "0123456789\r\n" +
+                "0\r\n" +
+                "\r\n");
+        HttpParser.RequestHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler, 1024);
+        parseAll(parser, buffer);
+
+        assertTrue(_headerCompleted);
+        assertTrue(_early);
+        assertNull(_content);
+        assertFalse(_messageCompleted);
+    }
+
     @Test
     public void testMultiParse()
     {
@@ -1209,7 +1440,7 @@ public class HttpParserTest
                 "Header1: value1\r\n" +
                 "Transfer-Encoding: chunked\r\n" +
                 "\r\n" +
-                "a;\r\n" +
+                "a;ext\r\n" +
                 "0123456789\r\n" +
                 "1a\r\n" +
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n" +
@@ -1275,7 +1506,7 @@ public class HttpParserTest
         ByteBuffer buffer1 = BufferUtil.toBuffer("Header1: value1\r\n" +
             "Transfer-Encoding: chunked\r\n" +
             "\r\n" +
-            "a;\r\n" +
+            "a;ext\r\n" +
             "0123456789\r\n" +
             "1a\r\n" +
             "ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n" +
