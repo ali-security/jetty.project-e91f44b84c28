@@ -13,6 +13,7 @@
 
 package org.eclipse.jetty.http;
 
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Collection;
@@ -537,6 +538,76 @@ public interface HttpURI
         private static boolean isIpLiteral(String host)
         {
             return host != null && host.startsWith("[");
+        }
+
+        /**
+         * Check a scheme per <a href="https://datatracker.ietf.org/doc/html/rfc3986#section-3.1">RFC3986</a>:
+         * {@code scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )}
+         *
+         * @param uri the URI string
+         * @param start the inclusive start index of the scheme
+         * @param end the exclusive end index of the scheme
+         * @return true if the scheme is valid
+         */
+        private static boolean isValidScheme(String uri, int start, int end)
+        {
+            if (end <= start)
+                return false;
+            for (int i = start; i < end; i++)
+            {
+                char c = uri.charAt(i);
+                boolean alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+                if (!alpha && (i == start || !(isDigit(c) || c == '+' || c == '-' || c == '.')))
+                    return false;
+            }
+            return true;
+        }
+
+        /**
+         * @param uri the URI string
+         * @param start the inclusive start index
+         * @param end the exclusive end index
+         * @return true if the text can only be an authority-form target (host and port), with no
+         * user info, path, query or fragment.
+         */
+        private static boolean isAuthorityForm(String uri, int start, int end)
+        {
+            for (int i = start; i < end; i++)
+            {
+                switch (uri.charAt(i))
+                {
+                    case '/':
+                    case '?':
+                    case '#':
+                    case '@':
+                        return false;
+                    default:
+                        break;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * Validate an IP literal host (eg {@code [::1]}) as an IPv6 address.
+         *
+         * @param ipLiteral the bracketed IP literal
+         * @throws IllegalArgumentException if the IP literal is not a valid IPv6 address
+         */
+        private static void validateInetAddress(String ipLiteral)
+        {
+            // An IPv6 address always contains a ':'. Without one the literal is not an address,
+            // and InetAddress would try to resolve it as a host name.
+            if (ipLiteral.indexOf(':') < 0)
+                throw new IllegalArgumentException("Bad [IPv6] address");
+            try
+            {
+                InetAddress.getByName(ipLiteral);
+            }
+            catch (Throwable e)
+            {
+                throw new IllegalArgumentException("Bad [IPv6] address", e);
+            }
         }
 
         private static boolean isHexDigit(char c)
@@ -1083,7 +1154,8 @@ public interface HttpURI
                         switch (c)
                         {
                             case '/':
-                                mark = i;
+                                pathMark = mark = i;
+                                segment = mark + 1;
                                 state = State.HOST_OR_PATH;
                                 break;
                             case ';':
@@ -1121,6 +1193,8 @@ public interface HttpURI
                                 pathMark = segment = i;
                                 state = State.PATH;
                                 break;
+                            case ':':
+                                throw new IllegalArgumentException("Bad Scheme");
                             default:
                                 mark = i;
                                 if (_scheme == null)
@@ -1140,7 +1214,17 @@ public interface HttpURI
                         switch (c)
                         {
                             case ':':
-                                // must have been a scheme
+                                // must have been a scheme, which must be valid
+                                if (!isValidScheme(uri, mark, i))
+                                {
+                                    // An authority-form target such as "127.0.0.1:8080" or "[::1]:8080"
+                                    // (as sent for CONNECT) is not a scheme, so parse it as an authority.
+                                    if (!isAuthorityForm(uri, mark, end))
+                                        throw new IllegalArgumentException("Bad scheme");
+                                    i = mark - 1;
+                                    state = State.HOST;
+                                    break;
+                                }
                                 _scheme = uri.substring(mark, i);
                                 // Start again with scheme set
                                 state = State.START;
@@ -1277,7 +1361,10 @@ public interface HttpURI
                             case '/':
                                 throw new IllegalArgumentException("No closing ']' for ipv6 in " + uri);
                             case ']':
-                                _host = uri.substring(mark, i + 1);
+                                String host = uri.substring(mark, i + 1);
+                                // the IP literal must be an IPv6 address that all parsers agree on
+                                validateInetAddress(host);
+                                _host = host;
                                 if (i + 1 == end)
                                 {
                                     // the IP literal ends the URI
@@ -1498,6 +1585,7 @@ public interface HttpURI
                     break;
                 case SCHEME_OR_PATH:
                 case HOST_OR_PATH:
+                    checkSegment(uri, segment, end, false);
                     _path = uri.substring(mark, end);
                     break;
                 case HOST:

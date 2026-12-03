@@ -18,6 +18,8 @@ import java.nio.ByteBuffer;
 import org.eclipse.jetty.util.BufferUtil;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -82,6 +84,27 @@ public class HttpGeneratorClientTest
         assertEquals(0, gen.getContentPrepared());
         assertThat(out, Matchers.containsString("GET /index.html HTTP/1.1"));
         assertThat(out, Matchers.not(Matchers.containsString("Content-Length")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"localhost:8080", "127.0.0.1:8080", "[::1]:8080"})
+    public void testCONNECTRequestLine(String authority) throws Exception
+    {
+        // The request-target of CONNECT is in authority-form, however the URI was created.
+        MetaData.Request[] requests = {
+            new RequestInfo("CONNECT", authority, HttpFields.build().add("Host", authority)),
+            new MetaData.Request("CONNECT", HttpURI.from(authority), HttpVersion.HTTP_1_1, HttpFields.build().add("Host", authority), -1)
+        };
+
+        for (MetaData.Request request : requests)
+        {
+            ByteBuffer header = BufferUtil.allocate(2048);
+            HttpGenerator gen = new HttpGenerator();
+            HttpGenerator.Result result = gen.generateRequest(request, header, null, null, true);
+            assertEquals(HttpGenerator.Result.FLUSH, result);
+            String out = BufferUtil.toString(header);
+            assertThat(out, Matchers.startsWith("CONNECT " + authority + " HTTP/1.1\r\n"));
+        }
     }
 
     @Test

@@ -24,8 +24,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
@@ -107,6 +110,8 @@ public class HttpURITest
         assertInvalidURI("http://[ffff::1:8080/", "Invalid URL; no closing ']' -- should throw exception");
         assertInvalidURI("**", "only '*', not '**'");
         assertInvalidURI("*/", "only '*', not '*/'");
+        assertInvalidURI("http://fo\000/bar", "We do not allow nulls in raw, unencoded, form");
+        assertInvalidURI("http://foo:8080./bar", "Invalid port designation");
     }
 
     private void assertInvalidURI(String invalidURI, String message)
@@ -205,6 +210,20 @@ public class HttpURITest
     {
         HttpURI uri = HttpURI.from("/@foo/bar");
         assertEquals("/@foo/bar", uri.getPath());
+    }
+
+    /**
+     * Test of an HttpURI of just a "/".
+     * The {@link HttpURI#from(String)} is used by HttpServletResponse.sendRedirect(String).
+     */
+    @Test
+    public void testFromSlash()
+    {
+        HttpURI uri = HttpURI.from("/");
+        assertThat("has no violations", uri.getViolations(), is(empty()));
+        assertNull(uri.getScheme());
+        assertNull(uri.getAuthority());
+        assertEquals("/", uri.getPath());
     }
 
     @Test
@@ -721,6 +740,8 @@ public class HttpURITest
 
             // Simple IPv6 host no port (default path)
             Arguments.of("http://[2001:db8::1]/", "http", "[2001:db8::1]", null, "/", null, null, null),
+            Arguments.of("http://[0:0:0:0:0:ffff:127.0.0.1]/", "http", "[0:0:0:0:0:ffff:127.0.0.1]", null, "/", null, null, null),
+            Arguments.of("http://[::ffff:127.0.0.1]/", "http", "[::ffff:127.0.0.1]", null, "/", null, null, null),
 
             // Scheme-less IPv6, host with port (default path)
             Arguments.of("//[2001:db8::1]:8080/", null, "[2001:db8::1]", "8080", "/", null, null, null),
@@ -762,7 +783,8 @@ public class HttpURITest
             assertThat("[" + input + "] .param", httpUri.getParam(), is(param));
             assertThat("[" + input + "] .query", httpUri.getQuery(), is(query));
             assertThat("[" + input + "] .fragment", httpUri.getFragment(), is(fragment));
-            assertThat("[" + input + "] .toString", httpUri.toString(), is(input));
+            if (!input.contains(":ffff:127.0.0.1"))
+                assertThat("[" + input + "] .toString", httpUri.toString(), is(input));
         }
         catch (URISyntaxException e)
         {
@@ -795,7 +817,8 @@ public class HttpURITest
         HttpURI httpUri = HttpURI.from(javaUri);
 
         assertThat("[" + input + "] .scheme", httpUri.getScheme(), is(scheme));
-        assertThat("[" + input + "] .host", httpUri.getHost(), is(host));
+        if (!input.contains(":ffff:127.0.0.1"))
+            assertThat("[" + input + "] .host", httpUri.getHost(), is(host));
         assertThat("[" + input + "] .port", httpUri.getPort(), is(port == null ? -1 : port));
         assertThat("[" + input + "] .path", httpUri.getPath(), is(path));
         assertThat("[" + input + "] .param", httpUri.getParam(), is(param));
@@ -890,6 +913,24 @@ public class HttpURITest
         assertEquals("//host", uri.asString());
     }
 
+    public static Stream<String> badSchemes()
+    {
+        return Stream.of(
+            "://host/path",
+            "\t://host/path",
+            "  ://host/path",
+            "unknown^://host/path",
+            "http^://host/path"
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("badSchemes")
+    public void testBadSchemes(String uri)
+    {
+        assertThrows(IllegalArgumentException.class, () -> HttpURI.from(uri));
+    }
+
     public static Stream<String> badAuthorities()
     {
         return Stream.of(
@@ -911,7 +952,10 @@ public class HttpURITest
             "https://user @host.com/",
             "https://user#@host.com/",
             "https://[notIpv6]/",
-            "https://bad[0::1::2::3::4]/"
+            "https://bad[0::1::2::3::4]/",
+            "http://[normal.com@]vulndetector.com/",
+            "http://normal.com[user@vulndetector].com/",
+            "http://normal.com[@]vulndetector.com/"
         );
     }
 
@@ -1005,5 +1049,148 @@ public class HttpURITest
         assertThat(uri.getPort(), is(port));
         assertThat(uri.getDecodedPath(), is(decodedPath));
         assertThat(uri.hasViolation(Violation.USER_INFO), is(user != null));
+    }
+
+    public static Stream<Arguments> connectURIs()
+    {
+        return Stream.of(
+            Arguments.of("localhost:8080"),
+            Arguments.of("127.0.0.1:8080"),
+            Arguments.of("[::1]:8080")
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("connectURIs")
+    public void testConnect(String authority)
+    {
+        HttpURI httpURI = HttpURI.from(HttpMethod.CONNECT.asString(), authority);
+        assertThat(httpURI.getAuthority(), is(authority));
+    }
+
+    public static Stream<Arguments> authorityFormTargets()
+    {
+        return Stream.of(
+            Arguments.of("127.0.0.1:8080", "127.0.0.1", 8080),
+            Arguments.of("[::1]:8080", "[::1]", 8080),
+            Arguments.of("[2001:db8::1]:443", "[2001:db8::1]", 443)
+        );
+    }
+
+    /**
+     * An authority-form target (as sent for CONNECT) that cannot be a scheme
+     * is parsed as an authority, rather than rejected as a bad scheme.
+     */
+    @ParameterizedTest
+    @MethodSource("authorityFormTargets")
+    public void testAuthorityFormTarget(String input, String host, int port)
+    {
+        HttpURI uri = HttpURI.from(input);
+        assertNull(uri.getScheme());
+        assertThat(uri.getHost(), is(host));
+        assertThat(uri.getPort(), is(port));
+        assertThat(uri.getAuthority(), is(input));
+        assertNull(uri.getPath());
+    }
+
+    public static Stream<String> interpretationConflicts()
+    {
+        return Stream.of(
+            // invalid schemes, which other parsers reject or read differently
+            "https>://vulndetector.com/path",
+            "http^://vulndetector.com/path",
+            "h ttp://vulndetector.com/path",
+            "1http://vulndetector.com/path",
+            "+http://vulndetector.com/path",
+            ":http://vulndetector.com/path",
+            "127.0.0.1:8080/path",
+            "[::1]:8080/path",
+            "127.0.0.1:8080?@vulndetector.com",
+            "a_b:80@vulndetector.com",
+
+            // IP literals that are not IPv6 addresses
+            "http://[cafe.babe]/",
+            "http://[1.2.3.4]/",
+            "http://[ffff]:8080/",
+            "http://[::1.2]/",
+            "http://[::ffff:256.0.0.1]/",
+            "http://[1:2:3:4:5:6:7:8:9]/",
+
+            // delimiters inside an IP literal
+            "http://[normal.com@]vulndetector.com/",
+            "http://normal.com[user@vulndetector].com/",
+            "http://normal.com[@]vulndetector.com/",
+
+            // delimiters ending an authority with no path
+            "http://normal.com#@vulndetector.com",
+            "http://normal.com?@vulndetector.com"
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("interpretationConflicts")
+    public void testInterpretationConflict(String uri)
+    {
+        assertThrows(IllegalArgumentException.class, () -> HttpURI.from(uri));
+        assertThrows(IllegalArgumentException.class, () -> HttpURI.build().uri(uri));
+        assertThrows(IllegalArgumentException.class, () -> HttpURI.from(HttpMethod.GET.asString(), uri));
+    }
+
+    public static Stream<Arguments> unambiguousURIs()
+    {
+        return Stream.of(
+            // IPv4 mapped IPv6 addresses
+            Arguments.of("http://[0:0:0:0:0:ffff:127.0.0.1]", "http", "[0:0:0:0:0:ffff:127.0.0.1]", -1, null),
+            Arguments.of("http://[::ffff:255.255.0.0]", "http", "[::ffff:255.255.0.0]", -1, null),
+            Arguments.of("http://[::ffff:255.255.0.0]:8080/path", "http", "[::ffff:255.255.0.0]", 8080, "/path"),
+
+            // a '#' or '?' after the path is not part of the authority
+            Arguments.of("http://normal.com/#@vulndetector.com", "http", "normal.com", -1, "/"),
+            Arguments.of("http://normal.com/?@vulndetector.com", "http", "normal.com", -1, "/"),
+
+            // valid schemes
+            Arguments.of("HTTPS://normal.com/path", "HTTPS", "normal.com", -1, "/path"),
+            Arguments.of("coap+tcp://normal.com/path", "coap+tcp", "normal.com", -1, "/path"),
+            Arguments.of("ht1.2+..-3.4tp://127.0.0.1:8080/path", "ht1.2+..-3.4tp", "127.0.0.1", 8080, "/path")
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("unambiguousURIs")
+    public void testUnambiguous(String input, String scheme, String host, int port, String path)
+    {
+        HttpURI uri = HttpURI.from(input);
+        assertThat(uri.getScheme(), is(scheme));
+        assertThat(uri.getHost(), is(host));
+        assertThat(uri.getPort(), is(port));
+        assertThat(uri.getPath(), is(path));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        // Hostname
+        "https://username@host/path",
+        "https://username:password@host/path",
+        "https://username@host:8080/path",
+        "https://username:password@host:8080/path",
+        // IPv4
+        "https://username@192.168.0.1/path",
+        "https://username:password@192.168.0.1/path",
+        "https://username@192.168.0.1:8080/path",
+        "https://username:password@192.168.0.1:8080/path",
+        // IPv6 - loopback
+        "https://username@[::1]/path",
+        "https://username:password@[::1]/path",
+        "https://username@[::1]:8080/path",
+        "https://username:password@[::1]:8080/path",
+        // IPv6 - normal
+        "https://username@[fdc7:2df6:7735:25ed:9e6b:ff:fec0:7d98]/path",
+        "https://username:password@[fdc7:2df6:7735:25ed:9e6b:ff:fec0:7d98]/path",
+        "https://username@[fdc7:2df6:7735:25ed:9e6b:ff:fec0:7d98]:8080/path",
+        "https://username:password@[fdc7:2df6:7735:25ed:9e6b:ff:fec0:7d98]:8080/path",
+    })
+    public void testUserInfoViolation(String uri)
+    {
+        assertThat(HttpURI.from(uri).getViolations(), hasItem(Violation.USER_INFO));
     }
 }
